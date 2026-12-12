@@ -1,0 +1,23 @@
+Error found:
+in module [33mMain[0m
+at tests/purs/failing/DeriveClauseContextNotOnVariables.purs:7:11 - 7:15 (line 7, column 11 - line 7, column 15)
+
+  Cannot infer the context of the derived instance
+  [33m                          [0m
+  [33m  Data.Show.Show (App f a)[0m
+  [33m                          [0m
+  since it requires the constraint
+  [33m                      [0m
+  [33m  Data.Show.Show (f a)[0m
+  [33m                      [0m
+  but an inferred context can only constrain type variables of the instance.
+  Declare the instance with [33mderive via (f a) instance[0m and an explicit context instead.
+
+in type class instance
+[33m                          [0m
+[33m  Data.Show.Show (App f a)[0m
+[33m                          [0m
+
+See https://github.com/purescript/documentation/blob/master/errors/CannotInferDerivedContext.md for more information,
+or to contribute content related to this error.
+
