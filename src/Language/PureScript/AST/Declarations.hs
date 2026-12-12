@@ -472,13 +472,24 @@ data InstanceDerivationStrategy
 data TypeInstanceBody
   = DerivedInstance
   -- ^ This is a derived instance
-  | NewtypeInstance
+  | NewtypeInstance DerivingForm
   -- ^ This is an instance derived from a newtype
-  | ViaInstance SourceType
+  | ViaInstance DerivingForm SourceType
   -- ^ This is an instance derived via the given type
   | ExplicitInstance [Declaration]
   -- ^ This is a regular (explicit) instance
   deriving (Show, Generic, NFData)
+
+-- | Where a @newtype@ or @via@ derived instance was written.
+data DerivingForm
+  = StandaloneDeriving
+  -- ^ A @derive … instance@ declaration, which states the instance head and
+  -- context
+  | ClauseDeriving
+  -- ^ A clause attached to a data or newtype declaration, which names only the
+  -- class. The type checker completes the instance head from the type's
+  -- parameters and infers the context.
+  deriving (Eq, Show, Generic, NFData)
 
 mapTypeInstanceBody :: ([Declaration] -> [Declaration]) -> TypeInstanceBody -> TypeInstanceBody
 mapTypeInstanceBody f = runIdentity . traverseTypeInstanceBody (Identity . f)
@@ -490,7 +501,7 @@ instanceBodyTypes = getConst . traverseInstanceBodyTypes (Const . pure)
 
 -- | Traverse the types referenced directly by a 'TypeInstanceBody'.
 traverseInstanceBodyTypes :: (Applicative f) => (SourceType -> f SourceType) -> TypeInstanceBody -> f TypeInstanceBody
-traverseInstanceBodyTypes f (ViaInstance ty) = ViaInstance <$> f ty
+traverseInstanceBodyTypes f (ViaInstance form ty) = ViaInstance form <$> f ty
 traverseInstanceBodyTypes _ other = pure other
 
 -- | A traversal for TypeInstanceBody

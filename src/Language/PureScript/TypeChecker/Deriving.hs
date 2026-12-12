@@ -2,7 +2,12 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeAbstractions #-}
-module Language.PureScript.TypeChecker.Deriving (deriveInstance) where
+module Language.PureScript.TypeChecker.Deriving
+  ( deriveInstance
+  , deriveClauseHead
+  , inferDeriveClauseContext
+  , MissingSuperclasses(..)
+  ) where
 
 import Protolude hiding (Type)
 
@@ -12,12 +17,12 @@ import Control.Monad.Trans.Writer (Writer, WriterT, runWriter, runWriterT)
 import Control.Monad.Writer.Class (MonadWriter(..))
 import Data.Align (align, unalign)
 import Data.Foldable (foldl1, foldr1)
-import Data.List (init, last, zipWith3, (!!))
+import Data.List (init, last, lookup, nubBy, zipWith3, (!!))
 import Data.Map qualified as M
 import Data.These (These(..), mergeTheseWith, these)
 
 import Control.Monad.Supply.Class (MonadSupply)
-import Language.PureScript.AST (Binder(..), CaseAlternative(..), ErrorMessageHint(..), Expr(..), InstanceDerivationStrategy(..), Literal(..), SourceSpan, WhereProvenance(..), nullSourceSpan, pattern ValueDecl)
+import Language.PureScript.AST (Binder(..), CaseAlternative(..), ErrorMessageHint(..), Expr(..), InstanceDerivationStrategy(..), Literal(..), SourceAnn, SourceSpan, WhereProvenance(..), nullSourceSpan, pattern ValueDecl)
 import Language.PureScript.AST.Utils (UnwrappedTypeConstructor(..), lam, lamCase, lamCase2, mkBinder, mkCtor, mkCtorBinder, mkLit, mkRef, mkVar, unguarded, unwrapTypeConstructor, utcQTyCon)
 import Language.PureScript.Constants.Libs qualified as Libs
 import Language.PureScript.Constants.Prim qualified as Prim
@@ -29,13 +34,13 @@ import Language.PureScript.Names (pattern ByNullSourcePos, Ident(..), ModuleName
 import Language.PureScript.PSString (PSString, mkString)
 import Language.PureScript.Sugar.TypeClasses (superClassDictionaryNames)
 import Language.PureScript.TypeChecker.Entailment (InstanceContext, SolverOptions(..), entails, findDicts)
-import Language.PureScript.TypeChecker.Kinds (checkKind, inferKind)
-import Language.PureScript.TypeChecker.Monad (CheckState(..), getEnv, getTypeClassDictionaries, rethrowWithPositionTC, unsafeCheckCurrentModule, withErrorMessageHint)
+import Language.PureScript.TypeChecker.Kinds (checkInstanceDeclaration, checkKind, inferKind)
+import Language.PureScript.TypeChecker.Monad (CheckState(..), getEnv, getTypeClassDictionaries, rethrowWithPositionTC, unsafeCheckCurrentModule, withErrorMessageHint, withFreshSubstitution)
 import Language.PureScript.TypeChecker.Skolems (newSkolemConstant, newSkolemScope)
 import Language.PureScript.TypeChecker.Synonyms (replaceAllTypeSynonyms)
-import Language.PureScript.TypeChecker.Unify (substituteType)
+import Language.PureScript.TypeChecker.Unify (freshTypeWithKind, substituteType)
 import Language.PureScript.TypeClassDictionaries (TypeClassDictionaryInScope(..))
-import Language.PureScript.Types (Constraint(..), pattern REmptyKinded, SourceType, Type(..), completeBinderList, eqType, eraseKindApps, everythingOnTypes, getAnnForType, replaceAllTypeVars, replaceTypeVars, srcConstraint, srcKindApp, srcTypeApp, srcTypeConstructor, srcTypeVar, usedTypeVariables)
+import Language.PureScript.Types (Constraint(..), pattern REmptyKinded, SourceConstraint, SourceType, Type(..), completeBinderList, eqType, eraseKindApps, everythingOnTypes, everywhereOnTypes, freeTypeVariables, getAnnForType, mapConstraintArgs, replaceAllTypeVars, replaceTypeVars, srcConstraint, srcKindApp, srcTypeApp, srcTypeConstructor, srcTypeVar, usedTypeVariables)
 
 -- | Extract the name of the newtype appearing in the last type argument of
 -- a derived newtype instance.
@@ -144,7 +149,7 @@ deriveViaInstance instType dictionary@UnwrappedTypeConstructor{..} className sup
     viaType' <- replaceAllTypeSynonyms boundViaType
     when (isQualifiedType viaType') $
       throwError . errorMessage $ InvalidViaType className (map eraseKindApps utcArgs) viaType
-    viaType'' <- atViaType $ checkViaKind (last tys) viaType'
+    viaType'' <- atViaType $ elaborateViaType (last tys) viaType'
     let viaTys = init tys ++ [viaType'']
     solve className viaTys
     members <- for (zip (membersFor tys) (membersFor viaTys)) $ \((Label member, memberType), (_, viaMemberType)) -> do
@@ -171,15 +176,6 @@ deriveViaInstance instType dictionary@UnwrappedTypeConstructor{..} className sup
 
   dictionaryType args =
     foldl srcTypeApp (foldl srcKindApp (srcTypeConstructor (utcQTyCon dictionary)) utcKindArgs) args
-
-  -- Checking the via type against the instance type's kind, rather than
-  -- comparing inferred kinds, instantiates kind-polymorphic via types.
-  checkViaKind :: SourceType -> SourceType -> m SourceType
-  checkViaKind ty via = do
-    (_, kind) <- inferKind ty
-    via' <- checkKind via kind
-    substitution <- gets checkSubstitution
-    pure (substituteType substitution via')
 
   -- Superclass instances are solved for the instance type, so a missing one is
   -- reported here rather than as an unsolved constraint in generated code.
@@ -245,6 +241,173 @@ deriveViaInstance instType dictionary@UnwrappedTypeConstructor{..} className sup
   constraintDictionary Constraint{..} =
     foldl srcTypeApp (foldl srcKindApp (srcTypeConstructor (coerceProperName . dictTypeName <$> constraintClass)) constraintKindArgs) constraintArgs
 
+-- | The instance head of a @newtype@ or @via@ deriving clause applies the type
+-- to as many of its parameters as the kind of the class argument allows, so
+-- @derive newtype (Functor)@ on @newtype Wrap f a@ derives @Functor (Wrap f)@.
+deriveClauseHead
+  :: forall m
+   . MonadError MultipleErrors m
+  => MonadState CheckState m
+  => ModuleName
+  -> SourceAnn
+  -> Qualified (ProperName 'ClassName)
+  -> SourceType
+  -> m SourceType
+deriveClauseHead mn sa className tyCon = do
+  UnwrappedTypeConstructor{..} <- maybe (internalCompilerError "deriveClauseHead: expected a type constructor") pure $ unwrapTypeConstructor tyCon
+  (_, _, params, _) <- lookupTypeDecl utcModuleName utcTyCon
+  firstKindCorrect [ applyTo applied | applied <- reverse (inits (map fst params)) ]
+    >>= maybe (throwError . errorMessage $ InvalidDeriveClauseKind className tyCon) pure
+  where
+  ann = getAnnForType tyCon
+
+  applyTo = foldl (\ty param -> TypeApp ann ty (TypeVar ann param)) tyCon
+
+  firstKindCorrect = foldr (\candidate rest -> bool rest (pure (Just candidate)) =<< isKindCorrect candidate) (pure Nothing)
+
+  isKindCorrect candidate =
+    (True <$ withFreshSubstitution (checkInstanceDeclaration mn (sa, [], className, [candidate])))
+      `catchError` const (pure False)
+
+-- | Whether inferring the context of a deriving clause fails or carries on
+-- when a superclass instance for the type is missing. Instances of deriving
+-- clauses can be missing because they are not checked yet.
+data MissingSuperclasses = RequireSuperclasses | SkipMissingSuperclasses
+  deriving (Eq)
+
+-- | Infers the context of a @newtype@ or @via@ deriving clause like GHC does:
+-- the constraints its derivation needs are solved with the type's variables
+-- as unknowns, and the constraints left unsolved become the context. For via
+-- clauses these are the via type's instance and the superclass instances of
+-- the type itself; for newtype clauses the wrapped type's instance.
+--
+-- The context must only constrain the type's variables, or else it is
+-- reported as 'CannotInferDerivedContext'. Any other failure infers no
+-- context and is left to the derivation, which reports it in terms of the
+-- instance.
+inferDeriveClauseContext
+  :: forall m
+   . MonadError MultipleErrors m
+  => MonadState CheckState m
+  => MonadSupply m
+  => MonadWriter MultipleErrors m
+  => ModuleName
+  -> MissingSuperclasses
+  -> SourceAnn
+  -> Qualified (ProperName 'ClassName)
+  -> SourceType
+  -> Maybe SourceType
+  -> m [SourceConstraint]
+inferDeriveClauseContext mn missingSuperclasses sa className instTy viaType =
+  withFreshSubstitution infer `catchError` \errors ->
+    if any (isCannotInfer . errorMessageSimple) (runMultipleErrors errors) then throwError errors else pure []
+  where
+  infer = do
+    (_, _, instTys, vars) <- checkInstanceDeclaration mn (sa, [], className, [instTy])
+    unknowns <- foldM instantiate [] vars
+    goals <- derivationGoals (map (replaceAllTypeVars unknowns) instTys) (replaceAllTypeVars unknowns)
+    unsolved <- reportConstraintsNotOnVariables unknowns (solveAll goals)
+    contextOf unknowns unsolved
+
+  -- The instances a via instance needs are the via type's and the type's own
+  -- superclass instances, while a newtype instance reuses the wrapped type's.
+  derivationGoals instTys instantiateType = case viaType of
+    Just via -> do
+      via' <- elaborateViaType (last instTys) . instantiateType =<< replaceAllTypeSynonyms via
+      TypeClassData{..} <- maybe (internalCompilerError "inferDeriveClauseContext: unknown type class") pure . M.lookup className . typeClasses =<< getEnv
+      let superclassArgs = map (replaceAllTypeVars (zip (map fst typeClassArguments) instTys))
+      pure $ (className, init instTys ++ [via']) : [ (superclass, superclassArgs args) | Constraint _ superclass _ args _ <- typeClassSuperclasses ]
+    Nothing -> do
+      utc <- maybe (throwError . errorMessage $ InvalidNewtypeInstance className instTys) pure $ unwrapTypeConstructor (last instTys)
+      args <- newtypeDictionaryArgs className instTys utc
+      pure [(className, args)]
+
+  -- The unsolved constraints become the context once the type's variables
+  -- replace their unknowns. If solving unified a variable with a type or with
+  -- another variable, no context can be stated, and the derivation reports
+  -- why.
+  contextOf unknowns unsolved = do
+    substitution <- gets checkSubstitution
+    let ownUnknowns = [ (u, name) | (name, ty) <- unknowns, name `elem` typeVariables, TUnknown _ u <- [substituteType substitution ty] ]
+    if length (ordNub (map fst ownUnknowns)) /= length typeVariables
+      then pure []
+      else nubBy sameConstraint <$> traverse (onVariables ownUnknowns . mapConstraintArgs (map (substituteType substitution))) unsolved
+
+  typeVariables = freeTypeVariables instTy
+
+  instantiate unknowns (name, kind) = do
+    unknown <- freshTypeWithKind (replaceAllTypeVars unknowns kind)
+    pure (unknowns ++ [(name, unknown)])
+
+  -- Solving every goal in one context lets later goals reuse the constraints
+  -- left unsolved by earlier ones.
+  solveAll goals = do
+    dictionaries <- getTypeClassDictionaries
+    fmap (map (\(_, _, constraint) -> constraint) . snd . snd) . flip evalStateT M.empty . runWriterT . for_ goals $ \(cls, args) ->
+      skipMissing cls . void $ entails (SolverOptions True False) (srcConstraint cls [] args Nothing) dictionaries []
+
+  skipMissing cls solve
+    | missingSuperclasses == SkipMissingSuperclasses && cls /= className =
+        solve `catchError` \errors -> unless (all (isMissing cls . errorMessageSimple) (runMultipleErrors errors)) (throwError errors)
+    | otherwise = solve
+
+  isMissing cls = \case
+    NoInstanceFound Constraint{ constraintClass } _ _ -> constraintClass == cls
+    _ -> False
+
+  -- A missing instance for a constraint mentioning the type's variables means
+  -- that the context would need that constraint, which is not on the
+  -- variables alone.
+  reportConstraintsNotOnVariables unknowns = rethrow $ \errors ->
+    case [ constraint | ErrorMessage _ (NoInstanceFound constraint _ _) <- runMultipleErrors errors, any containsUnknowns (constraintArgs constraint) ] of
+      constraint : _ -> cannotInfer (nameUnknowns [ (u, name) | (name, TUnknown _ u) <- unknowns ] constraint)
+      [] -> errors
+
+  onVariables ownUnknowns unsolved = do
+    let constraint = nameUnknowns ownUnknowns unsolved
+    unless (not (null (constraintArgs constraint)) && all isTypeVariable (constraintArgs constraint)) $
+      throwError (cannotInfer constraint)
+    pure constraint
+
+  isTypeVariable = \case
+    TypeVar _ name -> name `elem` typeVariables
+    _ -> False
+
+  nameUnknowns ownUnknowns Constraint{..} =
+    Constraint constraintAnn constraintClass [] (map (everywhereOnTypes nameUnknown) constraintArgs) Nothing
+    where
+    nameUnknown = \case
+      TUnknown ann u | Just name <- lookup u ownUnknowns -> TypeVar ann name
+      other -> other
+
+  sameConstraint c1 c2 = constraintClass c1 == constraintClass c2 && and (zipWith eqType (constraintArgs c1) (constraintArgs c2))
+
+  containsUnknowns = everythingOnTypes (||) $ \case
+    TUnknown{} -> True
+    _ -> False
+
+  cannotInfer = errorMessage . CannotInferDerivedContext className [instTy] viaType
+
+  isCannotInfer = \case
+    CannotInferDerivedContext{} -> True
+    _ -> False
+
+  errorMessageSimple (ErrorMessage _ simple) = simple
+
+-- | Checks a via type against the kind of the instance type it stands for.
+-- Checking, rather than comparing inferred kinds, instantiates kind-polymorphic
+-- via types.
+elaborateViaType
+  :: (MonadError MultipleErrors m, MonadState CheckState m)
+  => SourceType
+  -> SourceType
+  -> m SourceType
+elaborateViaType ty via = do
+  (_, kind) <- inferKind ty
+  via' <- checkKind via kind
+  substitution <- gets checkSubstitution
+  pure (substituteType substitution via')
+
 deriveNewtypeInstance
   :: forall m
    . MonadError MultipleErrors m
@@ -254,40 +417,10 @@ deriveNewtypeInstance
   -> [SourceType]
   -> UnwrappedTypeConstructor
   -> m Expr
-deriveNewtypeInstance className tys (UnwrappedTypeConstructor mn tyConNm dkargs dargs) = do
+deriveNewtypeInstance className tys utc@(UnwrappedTypeConstructor mn _ _ _) = do
     verifySuperclasses
-    (dtype, tyKindNames, tyArgNames, ctors) <- lookupTypeDecl mn tyConNm
-    go dtype tyKindNames tyArgNames ctors
+    DeferredDictionary className <$> newtypeDictionaryArgs className tys utc
   where
-    go (Just Newtype) tyKindNames tyArgNames [(_, [wrapped])] = do
-      -- The newtype might not be applied to all type arguments.
-      -- This is okay as long as the newtype wraps something which ends with
-      -- sufficiently many type applications to variables.
-      -- For example, we can derive Functor for
-      --
-      -- newtype MyArray a = MyArray (Array a)
-      --
-      -- since Array a is a type application which uses the last
-      -- type argument
-      wrapped' <- replaceAllTypeSynonyms wrapped
-      case stripRight (takeReverse (length tyArgNames - length dargs) tyArgNames) wrapped' of
-        Just wrapped'' -> do
-          let subst = zipWith (\(name, _) t -> (name, t)) tyArgNames dargs <> zip tyKindNames dkargs
-          wrapped''' <- replaceAllTypeSynonyms $ replaceAllTypeVars subst wrapped''
-          tys' <- mapM replaceAllTypeSynonyms tys
-          return (DeferredDictionary className (init tys' ++ [wrapped''']))
-        Nothing -> throwError . errorMessage $ InvalidNewtypeInstance className tys
-    go _ _ _ _ = throwError . errorMessage $ InvalidNewtypeInstance className tys
-
-    takeReverse :: Int -> [a] -> [a]
-    takeReverse n = take n . reverse
-
-    stripRight :: [(Text, Maybe kind)] -> SourceType -> Maybe SourceType
-    stripRight [] ty = Just ty
-    stripRight ((arg, _) : args) (TypeApp _ t (TypeVar _ arg'))
-      | arg == arg' = stripRight args t
-    stripRight _ _ = Nothing
-
     verifySuperclasses :: m ()
     verifySuperclasses = do
       env <- getEnv
@@ -326,6 +459,49 @@ deriveNewtypeInstance className tys (UnwrappedTypeConstructor mn tyConNm dkargs 
                 <=< toList . (M.lookup su <=< M.lookup (ByModuleName mn')))
             $ dicts
       in lookIn suModule || lookIn newtypeModule
+
+-- | The class arguments of the dictionary a newtype instance reuses: the
+-- instance's arguments, with the newtype replaced by the type it wraps.
+newtypeDictionaryArgs
+  :: forall m
+   . MonadError MultipleErrors m
+  => MonadState CheckState m
+  => Qualified (ProperName 'ClassName)
+  -> [SourceType]
+  -> UnwrappedTypeConstructor
+  -> m [SourceType]
+newtypeDictionaryArgs className tys (UnwrappedTypeConstructor mn tyConNm dkargs dargs) = do
+    (dtype, tyKindNames, tyArgNames, ctors) <- lookupTypeDecl mn tyConNm
+    go dtype tyKindNames tyArgNames ctors
+  where
+  go (Just Newtype) tyKindNames tyArgNames [(_, [wrapped])] = do
+    -- The newtype might not be applied to all type arguments.
+    -- This is okay as long as the newtype wraps something which ends with
+    -- sufficiently many type applications to variables.
+    -- For example, we can derive Functor for
+    --
+    -- newtype MyArray a = MyArray (Array a)
+    --
+    -- since Array a is a type application which uses the last
+    -- type argument
+    wrapped' <- replaceAllTypeSynonyms wrapped
+    case stripRight (takeReverse (length tyArgNames - length dargs) tyArgNames) wrapped' of
+      Just wrapped'' -> do
+        let subst = zipWith (\(name, _) t -> (name, t)) tyArgNames dargs <> zip tyKindNames dkargs
+        wrapped''' <- replaceAllTypeSynonyms $ replaceAllTypeVars subst wrapped''
+        tys' <- mapM replaceAllTypeSynonyms tys
+        return (init tys' ++ [wrapped'''])
+      Nothing -> throwError . errorMessage $ InvalidNewtypeInstance className tys
+  go _ _ _ _ = throwError . errorMessage $ InvalidNewtypeInstance className tys
+
+  takeReverse :: Int -> [a] -> [a]
+  takeReverse n = take n . reverse
+
+  stripRight :: [(Text, Maybe kind)] -> SourceType -> Maybe SourceType
+  stripRight [] ty = Just ty
+  stripRight ((arg, _) : args) (TypeApp _ t (TypeVar _ arg'))
+    | arg == arg' = stripRight args t
+  stripRight _ _ = Nothing
 
 data TypeInfo = TypeInfo
   { tiTypeParams :: [Text]

@@ -124,6 +124,8 @@ data SimpleErrorMessage
   | InvalidViaType (Qualified (ProperName 'ClassName)) [SourceType] SourceType
   | FloatingViaTypeVariables (Qualified (ProperName 'ClassName)) [SourceType] SourceType (NEL.NonEmpty Text)
   | MissingViaSuperclassInstance (Qualified (ProperName 'ClassName)) (Qualified (ProperName 'ClassName)) [SourceType]
+  | CannotInferDerivedContext (Qualified (ProperName 'ClassName)) [SourceType] (Maybe SourceType) SourceConstraint
+  | InvalidDeriveClauseKind (Qualified (ProperName 'ClassName)) SourceType
   | InvalidDerivedInstance (Qualified (ProperName 'ClassName)) [SourceType] Int
   | ExpectedTypeConstructor (Qualified (ProperName 'ClassName)) [SourceType] SourceType
   | InvalidNewtypeInstance (Qualified (ProperName 'ClassName)) [SourceType]
@@ -304,6 +306,8 @@ errorCode em = case unwrapErrorMessage em of
   InvalidViaType{} -> "InvalidViaType"
   FloatingViaTypeVariables{} -> "FloatingViaTypeVariables"
   MissingViaSuperclassInstance{} -> "MissingViaSuperclassInstance"
+  CannotInferDerivedContext{} -> "CannotInferDerivedContext"
+  InvalidDeriveClauseKind{} -> "InvalidDeriveClauseKind"
   InvalidNewtypeInstance{} -> "InvalidNewtypeInstance"
   MissingNewtypeSuperclassInstance{} -> "MissingNewtypeSuperclassInstance"
   UnverifiableSuperclassInstance{} -> "UnverifiableSuperclassInstance"
@@ -489,6 +493,8 @@ onTypesInErrorMessageM f (ErrorMessage hints simple) = ErrorMessage <$> traverse
   gSimple (InvalidViaType cl ts ty) = InvalidViaType cl <$> traverse f ts <*> f ty
   gSimple (FloatingViaTypeVariables cl ts ty vs) = FloatingViaTypeVariables cl <$> traverse f ts <*> f ty <*> pure vs
   gSimple (MissingViaSuperclassInstance su cl ts) = MissingViaSuperclassInstance su cl <$> traverse f ts
+  gSimple (CannotInferDerivedContext cl ts via con) = CannotInferDerivedContext cl <$> traverse f ts <*> traverse f via <*> overConstraintArgs (traverse f) con
+  gSimple (InvalidDeriveClauseKind cl ty) = InvalidDeriveClauseKind cl <$> f ty
   gSimple (InvalidNewtypeInstance cl ts) = InvalidNewtypeInstance cl <$> traverse f ts
   gSimple (MissingNewtypeSuperclassInstance cl1 cl2 ts) = MissingNewtypeSuperclassInstance cl1 cl2 <$> traverse f ts
   gSimple (UnverifiableSuperclassInstance cl1 cl2 ts) = UnverifiableSuperclassInstance cl1 cl2 <$> traverse f ts
@@ -1020,6 +1026,31 @@ prettyPrintSingleError (PPEOptions codeColor full level showDocs relPath fileCon
                 ]
             , line $ "is derived via another type, but its superclass " <> markCode (showQualified runProperName su) <> " has no instance for the same type."
             , line "Superclass instances are not taken from the via type; define or derive the superclass instance too."
+            ]
+    renderSimpleErrorMessage (CannotInferDerivedContext nm ts via (Constraint _ cnm _ cts _)) =
+      paras [ line "Cannot infer the context of the derived instance"
+            , markCodeBox $ indent $ Box.hsep 1 Box.left
+                [ line (showQualified runProperName nm)
+                , Box.vcat Box.left (map prettyTypeAtom ts)
+                ]
+            , line "since it requires the constraint"
+            , markCodeBox $ indent $ Box.hsep 1 Box.left
+                [ line (showQualified runProperName cnm)
+                , Box.vcat Box.left (map prettyTypeAtom cts)
+                ]
+            , line "but an inferred context can only constrain type variables of the instance."
+            , Box.hsep 1 Box.top
+                [ line "Declare the instance with"
+                , markCodeBox $ Box.hsep 1 Box.left $ case via of
+                    Just ty -> [line "derive via", prettyTypeAtom ty, line "instance"]
+                    Nothing -> [line "derive newtype instance"]
+                , line "and an explicit context instead."
+                ]
+            ]
+    renderSimpleErrorMessage (InvalidDeriveClauseKind nm ty) =
+      paras [ line $ "Cannot derive an instance of " <> markCode (showQualified runProperName nm) <> " for the type"
+            , markCodeBox $ indent $ prettyType ty
+            , line "since neither the type nor any application of it to its leading type parameters has the kind the type class expects."
             ]
     renderSimpleErrorMessage (InvalidViaType nm ts ty) =
       paras [ line "Cannot derive the type class instance"

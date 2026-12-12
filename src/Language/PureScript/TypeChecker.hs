@@ -12,13 +12,13 @@ import Protolude (headMay, maybeToLeft, ordNub, headDef)
 
 import Control.Lens ((^..), _2)
 import Control.Monad (when, unless, void, forM, zipWithM_)
-import Control.Monad.Error.Class (MonadError(..))
+import Control.Monad.Error.Class (MonadError(..), tryError)
 import Control.Monad.State.Class (MonadState(..), modify, gets)
 import Control.Monad.Supply.Class (MonadSupply)
 import Control.Monad.Writer.Class (MonadWriter, tell)
 
 import Data.Foldable (for_, traverse_, toList)
-import Data.List (nubBy, (\\), sort, group)
+import Data.List (nubBy, partition, (\\), sort, group)
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Either (partitionEithers)
 import Data.Text (Text)
@@ -38,6 +38,8 @@ import Language.PureScript.Linter.Wildcards (ignoreWildcardsUnderCompleteTypeSig
 import Language.PureScript.Names (Ident, ModuleName, ProperName, ProperNameType(..), Qualified(..), QualifiedBy(..), coerceProperName, disqualify, isPlainIdent, mkQualified)
 import Language.PureScript.Roles (Role)
 import Language.PureScript.Sugar.Names.Env (Exports(..))
+import Language.PureScript.Sugar.TypeClasses (instanceDictionaryType)
+import Language.PureScript.TypeChecker.Deriving (MissingSuperclasses(..), deriveClauseHead, inferDeriveClauseContext)
 import Language.PureScript.TypeChecker.Kinds as T
 import Language.PureScript.TypeChecker.Monad as T
 import Language.PureScript.TypeChecker.Roles as T
@@ -254,8 +256,82 @@ typeCheckAll
   => ModuleName
   -> [Declaration]
   -> m [Declaration]
-typeCheckAll moduleName = traverse go
+typeCheckAll moduleName declarations = do
+  others' <- traverse go others
+  deriveClauses' <- checkDeriveClauses RequireSuperclasses deriveClauses
+  let dictionaryTypes = M.fromList (mapMaybe instanceDictionaryTypeOf deriveClauses')
+  values' <- traverse (go . retypeDictionary dictionaryTypes) values
+  pure (others' ++ deriveClauses' ++ values')
   where
+  -- Instances of newtype and via deriving clauses are checked after all other
+  -- instances, since inferring their contexts solves constraints, but before
+  -- values, which include their dictionaries.
+  (deriveClauses, (others, values)) = break isValueDeclaration <$> partition isDeriveClause declarations
+
+  isDeriveClause = \case
+    TypeInstanceDeclaration _ _ _ _ _ _ _ _ (NewtypeInstance ClauseDeriving) -> True
+    TypeInstanceDeclaration _ _ _ _ _ _ _ _ (ViaInstance ClauseDeriving _) -> True
+    _ -> False
+
+  isValueDeclaration = \case
+    ValueDeclaration{} -> True
+    BindingGroupDeclaration{} -> True
+    _ -> False
+
+  -- | Checks the instances of deriving clauses, which may depend on each other
+  -- in any order: those that fail are retried as long as others succeed. When
+  -- none does, they are retried once more skipping superclass instances that
+  -- are still missing, which the derivation then reports.
+  checkDeriveClauses :: MissingSuperclasses -> [Declaration] -> m [Declaration]
+  checkDeriveClauses missingSuperclasses pending = do
+    (failed, checked) <- partitionEithers <$> traverse (attempt (checkDeriveClause missingSuperclasses)) pending
+    case failed of
+      [] -> pure checked
+      _ | not (null checked) -> (checked ++) <$> checkDeriveClauses missingSuperclasses (map fst failed)
+        | missingSuperclasses == RequireSuperclasses -> checkDeriveClauses SkipMissingSuperclasses pending
+        | otherwise -> throwError (foldMap snd failed)
+
+  -- Runs a check, keeping its state and warnings only if it succeeds.
+  attempt :: (Declaration -> m Declaration) -> Declaration -> m (Either (Declaration, MultipleErrors) Declaration)
+  attempt check d = do
+    original <- get
+    (result, warnings) <- withoutWarnings (tryError (check d))
+    case result of
+      Left errors -> Left (d, errors) <$ put original
+      Right d' -> Right d' <$ tell warnings
+
+  -- | Checks a deriving clause instance as the standalone instance it stands
+  -- for, with its head completed and its context inferred.
+  checkDeriveClause :: MissingSuperclasses -> Declaration -> m Declaration
+  checkDeriveClause missingSuperclasses d@(TypeInstanceDeclaration sa@(ss, _) na ch idx name _ className [tyCon] body) = do
+    env <- getEnv
+    case M.lookup className (typeClasses env) of
+      Just TypeClassData{ typeClassArguments = [_] } -> do
+        instTy <- rethrow (addHint (ErrorInInstance className [tyCon]) . addHint (positionedError ss)) $
+          deriveClauseHead moduleName sa className tyCon
+        deps <- rethrow (addHint (ErrorInInstance className [instTy]) . addHint (positionedError ss)) $
+          inferDeriveClauseContext moduleName missingSuperclasses sa className instTy (listToMaybe (instanceBodyTypes body))
+        go $ TypeInstanceDeclaration sa na ch idx name deps className [instTy] (standalone body)
+      _ -> go d
+  checkDeriveClause _ d = go d
+
+  standalone = \case
+    NewtypeInstance _ -> NewtypeInstance StandaloneDeriving
+    ViaInstance _ via -> ViaInstance StandaloneDeriving via
+    other -> other
+
+  instanceDictionaryTypeOf = \case
+    TypeInstanceDeclaration _ _ _ _ (Right name) deps className tys _ -> Just (name, instanceDictionaryType className tys deps)
+    _ -> Nothing
+
+  -- The dictionaries of deriving clauses were typed with the incomplete
+  -- instance head before it was checked.
+  retypeDictionary dictionaryTypes = \case
+    ValueDecl sa name nameKind [] [MkUnguarded (TypedValue True dict@DerivedInstancePlaceholder{} _)]
+      | Just ty <- M.lookup name dictionaryTypes ->
+          ValueDecl sa name nameKind [] [MkUnguarded (TypedValue True dict ty)]
+    other -> other
+
   go :: Declaration -> m Declaration
   go (DataDeclaration sa@(ss, _) dtype name args dctors) = do
     warnAndRethrow (addHint (ErrorInTypeConstructor name) . addHint (positionedError ss)) $ do

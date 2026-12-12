@@ -21,3 +21,19 @@
   of any newtypes involved must be in scope. Superclass instances are the
   instance type's own: a `Monoid` derived via `Additive Int` uses the type's
   own `Semigroup` instance. `via` is not a reserved word.
+
+  On types with parameters, `newtype` and `via` clauses derive an instance
+  for the type applied to its parameters, leaving off trailing ones to match
+  the kind the class expects, and infer the instance's constraints:
+
+  ```purescript
+  newtype Sum a = Sum a
+    derive (Semigroup, Monoid) via (Additive a) -- Semiring a => Semigroup (Sum a), …
+    derive newtype (Eq, Show)                   -- Eq a => Eq (Sum a), Show a => Show (Sum a)
+
+  newtype Wrap f a = Wrap (f a)
+    derive newtype (Functor)                    -- Functor f => Functor (Wrap f)
+  ```
+
+  Inferred constraints must be on the type's parameters; otherwise, write a
+  standalone declaration with an explicit context.

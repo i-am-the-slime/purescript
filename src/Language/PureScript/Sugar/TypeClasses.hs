@@ -6,6 +6,7 @@ module Language.PureScript.Sugar.TypeClasses
   ( desugarTypeClasses
   , typeClassMemberName
   , superClassDictionaryNames
+  , instanceDictionaryType
   ) where
 
 import Prelude
@@ -212,8 +213,8 @@ desugarDecl mn exps = go
     let d = TypeInstanceDeclaration sa na chainId idx (Right name') deps className tys body
     let explicitOrNot = case body of
           DerivedInstance -> Left $ DerivedInstancePlaceholder className KnownClassStrategy
-          NewtypeInstance -> Left $ DerivedInstancePlaceholder className NewtypeStrategy
-          ViaInstance viaTy -> Left $ DerivedInstancePlaceholder className (ViaStrategy viaTy)
+          NewtypeInstance _ -> Left $ DerivedInstancePlaceholder className NewtypeStrategy
+          ViaInstance _ viaTy -> Left $ DerivedInstancePlaceholder className (ViaStrategy viaTy)
           ExplicitInstance members -> Right members
     dictDecl <- case explicitOrNot of
       Right members
@@ -223,11 +224,7 @@ desugarDecl mn exps = go
           desugared <- desugarCases members
           typeInstanceDictionaryDeclaration sa name' mn deps className tys desugared
       Left dict ->
-        let
-          dictTy = foldl srcTypeApp (srcTypeConstructor (fmap (coerceProperName . dictTypeName) className)) tys
-          constrainedTy = quantify (foldr srcConstrainedType dictTy deps)
-        in
-          return $ ValueDecl sa name' Private [] [MkUnguarded (TypedValue True dict constrainedTy)]
+        return $ ValueDecl sa name' Private [] [MkUnguarded (TypedValue True dict (instanceDictionaryType className tys deps))]
     return (expRef name' className tys, [d, dictDecl])
   go other = return (Nothing, [other])
 
@@ -360,8 +357,7 @@ typeInstanceDictionaryDeclaration sa@(ss, _) name mn deps className tys decls =
   let superclasses = superClassDictionaryNames typeClassSuperclasses `zip` superclassesDicts
 
   let props = Literal ss $ ObjectLiteral $ map (first mkString) (members ++ superclasses)
-      dictTy = foldl srcTypeApp (srcTypeConstructor (fmap (coerceProperName . dictTypeName) className)) tys
-      constrainedTy = quantify (foldr srcConstrainedType dictTy deps)
+      constrainedTy = instanceDictionaryType className tys deps
       dict = App (Constructor ss (fmap (coerceProperName . dictTypeName) className)) props
       mkTV = if unreachable then TypedValue False (Var nullSourceSpan C.I_undefined) else TypedValue True dict
       result = ValueDecl sa name Private [] [MkUnguarded (mkTV constrainedTy)]
@@ -374,6 +370,12 @@ typeInstanceDictionaryDeclaration sa@(ss, _) name mn deps className tys decls =
     _ <- maybe (throwError . errorMessage' ss' $ ExtraneousClassMember ident className) return $ lookup ident tys'
     return val
   memberToValue _ _ = internalError "Invalid declaration in type instance definition"
+
+-- | The type of the dictionary of an instance with the given head and context.
+instanceDictionaryType :: Qualified (ProperName 'ClassName) -> [SourceType] -> [SourceConstraint] -> SourceType
+instanceDictionaryType className tys deps = quantify (foldr srcConstrainedType dictTy deps)
+  where
+  dictTy = foldl srcTypeApp (srcTypeConstructor (fmap (coerceProperName . dictTypeName) className)) tys
 
 declIdent :: Declaration -> Maybe Ident
 declIdent (ValueDeclaration vd) = Just (valdeclIdent vd)

@@ -27,6 +27,7 @@ import Language.PureScript.Names qualified as P
 import Language.PureScript.Roles qualified as P
 import Language.PureScript.Sugar qualified as P
 import Language.PureScript.Types qualified as P
+import Language.PureScript.TypeClassDictionaries (TypeClassDictionaryInScope(..))
 import Language.PureScript.Constants.Prim qualified as Prim
 import Language.PureScript.Sugar (RebracketCaller(CalledByDocs))
 
@@ -43,7 +44,34 @@ convertModule ::
   P.Module ->
   m Module
 convertModule externs env checkEnv =
-  fmap (insertValueTypesAndAdjustKinds checkEnv . convertSingleModule) . partiallyDesugar externs env
+  fmap (insertValueTypesAndAdjustKinds checkEnv . convertSingleModule . completeDeriveClauses checkEnv) . partiallyDesugar externs env
+
+-- |
+-- Takes the instance heads and contexts of newtype and via deriving clauses,
+-- which name only the class, from the instances the type checker completed.
+--
+completeDeriveClauses :: P.Environment -> P.Module -> P.Module
+completeDeriveClauses env (P.Module ss coms mn decls exps) =
+  P.Module ss coms mn (map complete decls) exps
+  where
+  complete = \case
+    P.TypeInstanceDeclaration sa na ch idx name _ className _ body
+      | isDeriveClause body
+      , Just dict <- find ((== Just ch) . tcdChain) (instancesOf className) ->
+          P.TypeInstanceDeclaration sa na ch idx name
+            (P.mapConstraintArgs (map P.eraseKindApps) <$> fromMaybe [] (tcdDependencies dict))
+            className
+            (P.eraseKindApps <$> tcdInstanceTypes dict)
+            body
+    other -> other
+
+  isDeriveClause = \case
+    P.NewtypeInstance P.ClauseDeriving -> True
+    P.ViaInstance P.ClauseDeriving _ -> True
+    _ -> False
+
+  instancesOf className =
+    foldMap (foldMap toList) $ Map.lookup className =<< Map.lookup (P.ByModuleName mn) (P.typeClassDictionaries env)
 
 -- |
 -- Convert FFI declarations into `DataDeclaration` so that the declaration's

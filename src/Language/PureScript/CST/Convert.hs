@@ -501,7 +501,7 @@ convertDeclaration fileName decl = case decl of
     let
       chainId = mkChainId fileName $ startSourcePos kw
       name' = mkPartialInstanceName nameSep cls args
-      instTy = convertDeriveStrategy fileName new via
+      instTy = convertDeriveStrategy fileName AST.StandaloneDeriving new via
       clsAnn = findInstanceAnn cls args
     pure $ AST.TypeInstanceDeclaration ann clsAnn chainId 0 name'
       (convertConstraint False fileName <$> maybe [] (toList . fst) ctrs)
@@ -610,7 +610,7 @@ convertDeriveClauses
 convertDeriveClauses fileName tyName = concatMap go
   where
   go (DeriveClause _ new (Wrapped _ classes _) via) =
-    map (convertClass (convertDeriveStrategy fileName new via)) (toList classes)
+    map (convertClass (convertDeriveStrategy fileName AST.ClauseDeriving new via)) (toList classes)
   convertClass body (DeriveClass cls) =
     AST.TypeInstanceDeclaration clsAnn clsAnn chainId 0 (Left genName)
       []
@@ -627,12 +627,13 @@ convertDeriveClauses fileName tyName = concatMap go
 -- strategy, otherwise the class must be one the compiler knows how to derive.
 convertDeriveStrategy
   :: String
+  -> AST.DerivingForm
   -> Maybe SourceToken
   -> Maybe (SourceToken, Type a)
   -> AST.TypeInstanceBody
-convertDeriveStrategy fileName new via
-  | Just (_, viaTy) <- via = AST.ViaInstance (convertType fileName viaTy)
-  | isJust new = AST.NewtypeInstance
+convertDeriveStrategy fileName form new via
+  | Just (_, viaTy) <- via = AST.ViaInstance form (convertType fileName viaTy)
+  | isJust new = AST.NewtypeInstance form
   | otherwise = AST.DerivedInstance
 
 genInstanceName :: QualifiedName (N.ProperName 'N.ClassName) -> Text.Text -> Text.Text
